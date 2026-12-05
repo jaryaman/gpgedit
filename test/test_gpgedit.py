@@ -1,6 +1,7 @@
 
 import getpass
 import os
+import re
 import shutil
 import signal
 import stat
@@ -61,7 +62,8 @@ def gpg_packets(path: Path):
 def assert_quantum_safe(path: Path):
     """AES-256, a SHA-512 key derivation at gpg's highest iteration count, and integrity protection"""
     packets = gpg_packets(path)
-    assert 'symkey enc packet: version 4, cipher 9, s2k 3, hash 10' in packets
+    # gpg 2.4 and later also list the AEAD mode ('aead 0' for none) between cipher and s2k
+    assert re.search(r'symkey enc packet: version 4, cipher 9, (aead 0, )?s2k 3, hash 10', packets)
     assert 'count 65011712' in packets
     assert 'tag=18' in packets  # symmetrically encrypted and integrity protected data
 
