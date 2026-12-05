@@ -31,6 +31,20 @@ Add `--allow-legacy` to accept them; they are written back with integrity protec
 gpgedit --rekey --allow-legacy old_enc.txt
 ```
 
+### Encryption
+Files are encrypted with AES-256 and integrity protection, and the password is stretched with SHA-512 at gpg's highest iteration count.
+These are pinned, so they hold whatever gpg version or `gpg.conf` is in use.
+gpgedit uses only password-based (symmetric) encryption, which quantum computers threaten far less than public-key encryption: a 256-bit key keeps about 128 bits of security against Grover's algorithm.
+The password is then the weakest link, so use a long, random one.
+
+### Checking existing files
+```bash
+gpgedit --audit *.gpg
+```
+Reports how each file is encrypted and whether it should be rekeyed, without asking for a password or changing anything.
+It exits with status 1 if any file needs attention.
+Files written before these settings were pinned can be brought up to them with `--rekey`, giving the same password as old and new if you wish to keep it.
+
 ## Development
 ```
 git clone https://github.com/jaryaman/gpgedit

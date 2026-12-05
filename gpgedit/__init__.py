@@ -1,6 +1,7 @@
 #!/usr/bin/python
 import getpass
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -19,6 +20,18 @@ TMP_ROOT = '/dev/shm'
 TMP_DIR_PREFIX = 'gpgedit-'
 TMP_FILE_NAME = 'data'
 RAM_FILESYSTEMS = ('tmpfs', 'ramfs')
+# Pinned so that what is written does not depend on the gpg version or a gpg.conf. A 256-bit key keeps
+# about 128 bits of security against a quantum computer running Grover's algorithm, the level NIST and
+# the NSA (CNSA 2.0) judge enough; the password is stretched with SHA-512 at gpg's highest iteration count.
+ENCRYPTION_ARGS = ['--cipher-algo', 'AES256', '--s2k-cipher-algo', 'AES256', '--s2k-digest-algo', 'SHA512',
+                   '--s2k-mode', '3', '--s2k-count', '65011712']
+# OpenPGP algorithm ids (RFC 9580, section 9)
+CIPHER_NAMES = {1: 'IDEA', 2: '3DES', 3: 'CAST5', 4: 'BLOWFISH', 7: 'AES128', 8: 'AES192', 9: 'AES256',
+                10: 'TWOFISH', 11: 'CAMELLIA128', 12: 'CAMELLIA192', 13: 'CAMELLIA256'}
+HASH_NAMES = {1: 'MD5', 2: 'SHA1', 3: 'RIPEMD160', 8: 'SHA256', 9: 'SHA384', 10: 'SHA512', 11: 'SHA224'}
+QUANTUM_SAFE_CIPHERS = ('AES256',)
+# data packets that carry integrity protection: 18 is CFB with a modification detection code, 20 is AEAD
+PROTECTED_DATA_TAGS = (18, 20)
 
 
 # *** functions ***
@@ -94,7 +107,7 @@ def _augment(file: 'File'):
 
 
 def _encrypt_temp_to_data(temp_file: 'File', data_file: 'File', passwd: str):
-    cmd = ['gpg', '-a', '--yes', '--batch', '--no-tty', '--symmetric', '--passphrase-fd', '0',
+    cmd = ['gpg', '-a', '--yes', '--batch', '--no-tty', '--symmetric', *ENCRYPTION_ARGS, '--passphrase-fd', '0',
            '--output', str(data_file.path), '--', str(temp_file.path)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     proc.stdin.write(bytes(passwd, 'utf-8'))
@@ -121,8 +134,8 @@ def _encrypt_bytes_to_data(data: bytes, data_file: 'File', passwd: str):
     try:
         os.write(passwd_write, bytes(passwd, 'utf-8'))
         os.close(passwd_write)
-        cmd = ['gpg', '-a', '--yes', '--batch', '--no-tty', '--symmetric', '--passphrase-fd', str(passwd_read),
-               '--output', str(data_file.path)]
+        cmd = ['gpg', '-a', '--yes', '--batch', '--no-tty', '--symmetric', *ENCRYPTION_ARGS,
+               '--passphrase-fd', str(passwd_read), '--output', str(data_file.path)]
         proc = subprocess.run(cmd, input=data, pass_fds=(passwd_read,))
     finally:
         os.close(passwd_read)
@@ -225,6 +238,52 @@ def rekey(data_file_paths, allow_legacy=False):
             if new_file.path.exists():
                 os.remove(new_file.path)
     print("Rekeyed %d file(s)." % len(data_files))
+
+
+def _inspect(data_file: 'File'):
+    """How a file was encrypted, read from its packet headers without the password
+
+    Returns the cipher name, key-derivation hash name, iteration count and whether the data is integrity
+    protected, or None if the file is not encrypted with a password.
+    """
+    # the empty passphrase cannot decrypt anything, and with no symkey cache gpg will not use a remembered one
+    cmd = ['gpg', '--list-packets', '--batch', '--no-tty', '--no-symkey-cache', '--passphrase-fd', '0',
+           '--', str(data_file.path)]
+    proc = subprocess.run(cmd, input=b'', stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    packets = proc.stdout.decode(errors='replace')
+    symkey = re.search(r'symkey enc packet: version \d+, cipher (\d+),.*? hash (\d+)', packets)
+    if symkey is None:
+        return None
+    count = re.search(r'count (\d+)', packets)
+    tags = [int(tag) for tag in re.findall(r'\btag=(\d+)', packets)]
+    cipher, digest = int(symkey.group(1)), int(symkey.group(2))
+    return (CIPHER_NAMES.get(cipher, 'cipher %d' % cipher), HASH_NAMES.get(digest, 'hash %d' % digest),
+            int(count.group(1)) if count else None, any(tag in PROTECTED_DATA_TAGS for tag in tags))
+
+
+def audit(data_file_paths):
+    """Report how each file is encrypted and which need rekeying; True if none do
+
+    Needs no password and changes nothing.
+    """
+    all_ok = True
+    for path in data_file_paths:
+        found = _inspect(File(path)) if Path(path).is_file() else None
+        if found is None:
+            print('%s: not a password-encrypted gpg file' % path)
+            all_ok = False
+            continue
+        cipher, digest, count, protected = found
+        details = '%s, key from %s%s, %s' % (cipher, digest, ' x%d' % count if count else '',
+                                             'integrity protected' if protected else 'no integrity protection')
+        if not protected:
+            verdict, all_ok = 'rekey with --rekey --allow-legacy', False
+        elif cipher not in QUANTUM_SAFE_CIPHERS:
+            verdict, all_ok = 'rekey with --rekey', False
+        else:
+            verdict = 'ok'
+        print('%s: %s: %s' % (path, details, verdict))
+    return all_ok
 
 
 # *** classes ***

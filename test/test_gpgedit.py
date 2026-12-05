@@ -18,7 +18,7 @@ from gpgedit import (BACKUP_SUFFIX, TMP_FILE_NAME, File, _augment,
                      _decrypt_data_to_temp, _encrypt_temp_to_data,
                      _file_changed, _initialize_temp, _launch_editor,
                      _make_backup, edit_encrypted, generate_encrypted,
-                     get_input_file, get_input_message, rekey)
+                     audit, get_input_file, get_input_message, rekey)
 from gpgedit.__main__ import main
 
 # *** global variables ***
@@ -52,6 +52,18 @@ def gpg_decrypt(path: Path, passwd: str):
     """Decrypt with gpg directly, independently of the code under test"""
     return subprocess.run(['gpg', '-d', '--batch', '--no-tty', '--passphrase-fd', '0', '--', str(path)],
                           input=passwd.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+def gpg_packets(path: Path):
+    """The packet listing gpg gives for a file without its password, independently of the code under test"""
+    return subprocess.run(['gpg', '--list-packets', '--batch', '--no-tty', '--no-symkey-cache', '--passphrase-fd', '0',
+                           '--', str(path)], input=b'', stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode()
+
+def assert_quantum_safe(path: Path):
+    """AES-256, a SHA-512 key derivation at gpg's highest iteration count, and integrity protection"""
+    packets = gpg_packets(path)
+    assert 'symkey enc packet: version 4, cipher 9, s2k 3, hash 10' in packets
+    assert 'count 65011712' in packets
+    assert 'tag=18' in packets  # symmetrically encrypted and integrity protected data
 
 def write_script(path: Path, body: str):
     path.write_text('#!/bin/sh\n' + body + '\n')
@@ -507,7 +519,117 @@ def test_rekey_allow_legacy_also_handles_current_files(mocker, vault):
     assert gpg_decrypt(vault/'modern.gpg', 'new-pass').stdout == b'modern\n'
 
 
+# *** tests for the algorithms used ***
+@pytest.fixture
+def weak_gpg_conf(monkeypatch, tmp_path):
+    """A gpg home whose gpg.conf asks for weak choices, which gpgedit must not take"""
+    home = tmp_path/'gnupg'
+    home.mkdir(mode=0o700)
+    (home/'gpg.conf').write_text('cipher-algo CAST5\ns2k-cipher-algo CAST5\ns2k-digest-algo SHA1\ns2k-count 1024\n')
+    monkeypatch.setenv('GNUPGHOME', str(home))
+    return home
+
+def test_generate_encrypted_is_quantum_safe(mocker, shm_root, tmp_path, weak_gpg_conf):
+    generate_encrypted_dummy(mocker, tmp_path/'new.gpg')
+    assert_quantum_safe(tmp_path/'new.gpg')
+
+def test_edit_encrypted_is_quantum_safe(mocker, shm_root, tmp_path, weak_gpg_conf):
+    legacy = tmp_path/'legacy.gpg'
+    legacy.write_text(LEGACY_MESSAGE)
+    # an edited file is written afresh, so even a weak one comes back strong
+    mocker.patch('gpgedit._decrypt_data_to_temp', side_effect=lambda d, t, p: t.path.write_text('old'))
+    mocker.patch('gpgedit._launch_editor', side_effect=lambda f: f.path.write_text('new text'))
+    mocker.patch('getpass.getpass', return_value='legacy-pass')
+
+    edit_encrypted(legacy)
+
+    assert_quantum_safe(legacy)
+    assert gpg_decrypt(legacy, 'legacy-pass').stdout == b'new text'
+
+def test_rekey_is_quantum_safe(mocker, tmp_path, weak_gpg_conf):
+    legacy = tmp_path/'legacy_enc.txt'
+    legacy.write_text(LEGACY_MESSAGE)
+    mocker.patch('getpass.getpass', side_effect=['legacy-pass', 'new-pass', 'new-pass'])
+
+    rekey([legacy], allow_legacy=True)
+
+    assert_quantum_safe(legacy)
+
+
+# *** tests for audit ***
+def test_audit_passes_a_file_gpgedit_wrote(mocker, vault, capsys):
+    assert audit([vault/'a.gpg']) is True
+    out = capsys.readouterr().out
+    assert 'a.gpg: AES256' in out and 'ok' in out
+
+def test_audit_flags_a_legacy_file(tmp_path, capsys):
+    legacy = tmp_path/'legacy_enc.txt'
+    legacy.write_text(LEGACY_MESSAGE)
+
+    assert audit([legacy]) is False
+
+    out = capsys.readouterr().out
+    assert 'legacy_enc.txt: CAST5' in out
+    assert 'no integrity protection' in out
+    assert '--rekey --allow-legacy' in out
+
+def test_audit_flags_a_small_key(tmp_path, capsys):
+    path = tmp_path/'aes128.gpg'
+    subprocess.run(['gpg', '-a', '--batch', '--no-tty', '--symmetric', '--cipher-algo', 'AES128',
+                    '--passphrase', 'p', '--output', str(path)], input=b'x', check=True, stderr=subprocess.DEVNULL)
+
+    assert audit([path]) is False
+
+    out = capsys.readouterr().out
+    assert 'aes128.gpg: AES128' in out
+    assert '--rekey' in out and '--allow-legacy' not in out
+
+def test_audit_reports_a_file_it_cannot_read(tmp_path, capsys):
+    plain = tmp_path/'plain.txt'
+    plain.write_text('not encrypted')
+
+    assert audit([plain, tmp_path/'missing.gpg']) is False
+
+    out = capsys.readouterr().out
+    assert 'plain.txt: not a password-encrypted gpg file' in out
+    assert 'missing.gpg: not a password-encrypted gpg file' in out
+
+def test_audit_does_not_ask_for_a_password(mocker, vault):
+    getpass_mock = mocker.patch('getpass.getpass')
+    audit([vault/'a.gpg'])
+    getpass_mock.assert_not_called()
+
+def test_audit_leaves_files_unchanged(vault, tmp_path):
+    legacy = vault/'legacy_enc.txt'
+    legacy.write_text(LEGACY_MESSAGE)
+    paths = sorted(vault.iterdir())
+    before = [p.read_bytes() for p in paths]
+
+    audit(paths)
+
+    assert [p.read_bytes() for p in paths] == before
+    assert sorted(vault.iterdir()) == paths
+
+
 # *** tests for the command line ***
+def test_main_audit_exits_nonzero_when_a_file_needs_rekeying(tmp_path):
+    legacy = tmp_path/'legacy_enc.txt'
+    legacy.write_text(LEGACY_MESSAGE)
+    with pytest.raises(SystemExit) as exit_info:
+        main(['--audit', str(legacy)])
+    assert exit_info.value.code == 1
+
+def test_main_audit_returns_normally_when_all_is_well(vault):
+    main(['--audit', str(vault/'a.gpg'), str(vault/'b.gpg')])
+
+def test_main_audit_needs_a_file():
+    with pytest.raises(SystemExit):
+        main(['--audit'])
+
+def test_main_audit_and_rekey_are_exclusive(vault):
+    with pytest.raises(SystemExit):
+        main(['--audit', '--rekey', str(vault/'a.gpg')])
+
 def test_main_rekey_allow_legacy_option(mocker, tmp_path):
     legacy = tmp_path/'legacy_enc.txt'
     legacy.write_text(LEGACY_MESSAGE)
